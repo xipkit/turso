@@ -1899,6 +1899,16 @@ pub fn translate_alter_table(
                 let mut table = btree.clone();
                 table.columns_mut()[column_index] = replacement_column;
                 table.prepare_generated_columns()?;
+                let column_names: Vec<&str> = table
+                    .columns()
+                    .iter()
+                    .filter_map(|c| c.name.as_deref())
+                    .collect();
+                for constraint in &definition.constraints {
+                    if let ast::ColumnConstraint::Check(expr) = &constraint.constraint {
+                        validate_check_expr(expr, &table.name, &column_names, resolver)?;
+                    }
+                }
                 Some(table)
             } else {
                 None
