@@ -1833,3 +1833,38 @@ fn test_cdc_drop_turso_cdc_version(db: TempDatabase) {
     );
     assert_eq!(rows, vec![vec![Value::Integer(0)]]);
 }
+
+#[turso_macros::test(mvcc)]
+fn test_cdc_trigger_change_ids_survive_multi_row_delete(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE src(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE audit(id INTEGER PRIMARY KEY AUTOINCREMENT, value INTEGER)",
+        "INSERT INTO src VALUES (1),(2),(3)",
+        "PRAGMA capture_data_changes_conn('full')",
+        "CREATE TEMP TRIGGER log_delete AFTER DELETE ON src BEGIN
+            INSERT INTO audit(value) VALUES (OLD.id);
+        END",
+        "BEGIN IMMEDIATE",
+        "DELETE FROM src",
+        "COMMIT",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT change_type, table_name, id FROM turso_cdc ORDER BY change_id",
+    );
+    let mut expected = Vec::new();
+    for id in 1..=3 {
+        for (op, table) in [(-1, "src"), (1, "audit")] {
+            expected.push(vec![
+                Value::Integer(op),
+                Value::Text(table.into()),
+                Value::Integer(id),
+            ]);
+        }
+    }
+    expected.push(vec![Value::Integer(2), Value::Null, Value::Null]);
+    assert_eq!(rows, expected);
+}
