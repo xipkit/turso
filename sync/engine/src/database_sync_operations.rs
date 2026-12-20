@@ -5421,6 +5421,23 @@ mod tests {
     }
 
     #[test]
+    fn schema_ops_reject_row_type_change() {
+        let deltas = BTreeMap::from([(
+            2,
+            schema_delta(
+                Some(("table", "core", "CREATE TABLE core (id TEXT PRIMARY KEY)")),
+                Some(("view", "core", "CREATE VIEW core AS SELECT 1")),
+            ),
+        )]);
+        let mut ops = Vec::new();
+        let err = super::append_schema_ops(deltas, &mut ops).unwrap_err();
+        assert!(
+            matches!(err, crate::errors::Error::DatabaseSyncEngineError(ref msg) if msg.contains("changed type")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
     fn mvcc_pull_drops_indexed_generated_column_and_its_index_in_one_transaction() {
         let rows = replay_schema_deltas(
             BTreeMap::from([

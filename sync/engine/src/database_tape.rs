@@ -3594,6 +3594,161 @@ mod tests {
         );
     }
 
+    #[test]
+    pub fn test_schema_refresh_drops_and_adds_columns_on_same_table_in_one_batch() {
+        // Middle column `old_mid` dropped and new trailing column `added` added in one batch:
+        // positional matcher recognizes `keep` in `local[index + 1..]` so it drops `old_mid`
+        // rather than renaming it to `keep`, preserves `keep` values, and appends `added`.
+        let rows = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE core (id TEXT PRIMARY KEY, old_mid TEXT, keep TEXT)",
+                "INSERT INTO core VALUES ('r1', 'stale', 'v1')",
+            ],
+            vec![
+                table_refresh("CREATE TABLE core (id TEXT PRIMARY KEY, keep TEXT, added TEXT)"),
+                row_upsert(2, &["r2", "v2", "new"]),
+            ],
+            "SELECT id, keep, added FROM core ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![text("r1"), text("v1"), turso_core::Value::Null],
+                vec![text("r2"), text("v2"), text("new")],
+            ]
+        );
+
+        // Generated column before an added regular column: positional matcher drops the
+        // trailing generated column rather than renaming it to the regular column `note`.
+        let gencol_rows = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, g TEXT AS (upper(a)))",
+                "INSERT INTO core (id, a) VALUES ('r1', 'abc')",
+            ],
+            vec![
+                table_refresh(
+                    "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, note TEXT, g TEXT AS (upper(a)))",
+                ),
+                row_upsert(2, &["r2", "xyz", "hello"]),
+            ],
+            "SELECT id, a, note, g FROM core ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(
+            gencol_rows,
+            vec![
+                vec![
+                    text("r1"),
+                    text("abc"),
+                    turso_core::Value::Null,
+                    text("ABC"),
+                ],
+                vec![text("r2"), text("xyz"), text("hello"), text("XYZ")],
+            ]
+        );
+    }
+
+    #[test]
+    pub fn test_schema_refresh_drops_trigger_before_table_column_drop() {
+        let rows = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE core (id TEXT PRIMARY KEY, legacy TEXT, name TEXT)",
+                "CREATE TRIGGER core_legacy_immutable BEFORE UPDATE OF legacy ON core BEGIN SELECT RAISE(ABORT, 'immutable'); END",
+                "INSERT INTO core VALUES ('r1', 'old', 'kept')",
+            ],
+            vec![
+                DatabaseTapeOperation::SchemaReplay(DatabaseSchemaReplay::Drop {
+                    kind: DatabaseSchemaKind::Trigger,
+                    name: "core_legacy_immutable".to_string(),
+                }),
+                table_refresh("CREATE TABLE core (id TEXT PRIMARY KEY, name TEXT)"),
+                row_upsert(2, &["r2", "fresh"]),
+            ],
+            "SELECT id, name, (SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'core_legacy_immutable') FROM core ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![text("r1"), text("kept"), turso_core::Value::from_i64(0)],
+                vec![text("r2"), text("fresh"), turso_core::Value::from_i64(0)],
+            ]
+        );
+    }
+
+    #[test]
+    pub fn test_schema_refresh_applies_remote_column_definition_and_keeps_local_on_violation() {
+        // Remote Refresh updates column definition (e.g. DEFAULT) on matching regular column,
+        // while local CREATE TABLE statement replay must not alter remote columns.
+        let rows = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE core (id TEXT PRIMARY KEY, status TEXT DEFAULT 'old')",
+                "INSERT INTO core (id) VALUES ('r1')",
+            ],
+            vec![
+                table_refresh(
+                    "CREATE TABLE core (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new')",
+                ),
+                DatabaseTapeOperation::RowChange(DatabaseTapeRowChange {
+                    change_id: 0,
+                    change_time: 0,
+                    change: DatabaseTapeRowChangeType::Insert {
+                        after: crate::alloc::vec![
+                            text("table"),
+                            text("core"),
+                            text("core"),
+                            turso_core::Value::from_i64(2),
+                            text("CREATE TABLE core (id TEXT PRIMARY KEY, status TEXT DEFAULT 'local')"),
+                        ],
+                    },
+                    table_name: super::SQLITE_SCHEMA_TABLE.to_string(),
+                    id: 2,
+                }),
+            ],
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'core'",
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![text(
+                "CREATE TABLE core (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new')"
+            )]]
+        );
+
+        // When an existing local row violates a tightened NOT NULL or CHECK constraint,
+        // Refresh keeps the local column definition and continues replay.
+        let violated = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE core (id TEXT PRIMARY KEY, note TEXT, score INTEGER)",
+                "INSERT INTO core (id, note, score) VALUES ('r1', NULL, 0)",
+            ],
+            vec![
+                table_refresh(
+                    "CREATE TABLE core (id TEXT PRIMARY KEY, note TEXT NOT NULL, score INTEGER CHECK (score > 0))",
+                ),
+                row_upsert(2, &["r2", "ok", "5"]),
+            ],
+            "SELECT id, note, sql FROM core JOIN sqlite_schema ON sqlite_schema.type = 'table' AND sqlite_schema.name = 'core' ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(
+            violated,
+            vec![
+                vec![
+                    text("r1"),
+                    turso_core::Value::Null,
+                    text("CREATE TABLE core (id TEXT PRIMARY KEY, note TEXT, score INTEGER)"),
+                ],
+                vec![
+                    text("r2"),
+                    text("ok"),
+                    text("CREATE TABLE core (id TEXT PRIMARY KEY, note TEXT, score INTEGER)"),
+                ],
+            ]
+        );
+    }
+
     fn replay_on_table_with_generated_columns(
         setup: &[&str],
         operations: Vec<DatabaseTapeOperation>,
