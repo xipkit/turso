@@ -3984,7 +3984,7 @@ mod tests {
             PullUpdatesRespProtoBody, PullUpdatesStreamKind,
         },
         types::{
-            parse_bin_record, Coro, DatabasePullRevision,
+            parse_bin_record, Coro, DatabasePullRevision, DatabaseRowMutation,
             DatabaseRowTransformResult, DatabaseSchemaReplay, DatabaseTapeOperation,
             DatabaseTapeRowChange, DatabaseTapeRowChangeType,
         },
