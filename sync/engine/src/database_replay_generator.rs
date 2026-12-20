@@ -916,7 +916,8 @@ impl DatabaseReplayGenerator {
         match statement.run_ignore_rows() {
             Ok(()) => Ok(()),
             Err(
-                error @ (turso_core::LimboError::Constraint(_)
+                error @ (turso_core::LimboError::InternalError(_)
+                | turso_core::LimboError::Constraint(_)
                 | turso_core::LimboError::ForeignKeyConstraint(_)
                 | turso_core::LimboError::ConversionError(_)
                 | turso_core::LimboError::InvalidColumnType),
