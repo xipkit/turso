@@ -29,8 +29,8 @@ use crate::{
     errors::Error,
     io_operations::IoOperations,
     server_proto::{
-        self, Batch, BatchCond, BatchStep, BatchStreamReq, PageData, PageUpdatesEncodingReq,
-        PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
+        self, Batch, BatchCond, BatchCondList, BatchStep, BatchStreamReq, PageData,
+        PageUpdatesEncodingReq, PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
         PullUpdatesRespProtoBody, PullUpdatesStreamKind, Stmt, StmtResult, StreamRequest,
     },
     types::{
@@ -2771,7 +2771,7 @@ pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     };
 
     let no_ignored_steps = std::collections::HashSet::new();
-    let response = match sql_execute_http(ctx, init_hrana_request, &no_ignored_steps).await {
+    let response = match sql_execute_http(ctx, init_hrana_request, &no_ignored_steps, None).await {
         Ok(response) => response,
         Err(Error::DatabaseSyncEngineError(err)) if err.contains("no such table") => {
             return Ok((source_pull_gen, None));
@@ -2947,7 +2947,20 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         None
     };
 
-    let step = |query, args| BatchStep {
+    let in_tx = || BatchCond::Not {
+        cond: Box::new(BatchCond::IsAutocommit {}),
+    };
+    let after_required = |prev_required: u32| {
+        BatchCond::And(BatchCondList {
+            conds: vec![
+                in_tx(),
+                BatchCond::Ok {
+                    step: prev_required,
+                },
+            ],
+        })
+    };
+    let make_step = |query, args, condition| BatchStep {
         stmt: Stmt {
             sql: Some(query),
             sql_id: None,
@@ -2956,26 +2969,48 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
             want_rows: Some(false),
             replication_index: None,
         },
-        condition: Some(BatchCond::Not {
-            cond: Box::new(BatchCond::IsAutocommit {}),
-        }),
+        condition: Some(condition),
     };
 
     let mut add_column_step_indices = std::collections::HashSet::new();
-    let mut sql_over_http_requests = vec![
-        BatchStep {
-            stmt: Stmt {
-                sql: Some("BEGIN IMMEDIATE".to_string()),
-                sql_id: None,
-                args: Vec::new(),
-                named_args: Vec::new(),
-                want_rows: Some(false),
-                replication_index: None,
-            },
-            condition: None,
+    let mut sql_over_http_requests = vec![BatchStep {
+        stmt: Stmt {
+            sql: Some("BEGIN IMMEDIATE".to_string()),
+            sql_id: None,
+            args: Vec::new(),
+            named_args: Vec::new(),
+            want_rows: Some(false),
+            replication_index: None,
         },
-        step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
-    ];
+        condition: None,
+    }];
+    let mut last_required_step: u32 = 0;
+
+    let push_step = |requests: &mut Vec<BatchStep>,
+                     last_required: &mut u32,
+                     query: String,
+                     args: Vec<server_proto::Value>,
+                     required: bool|
+     -> Result<usize> {
+        let step_idx = requests.len();
+        requests.push(make_step(query, args, after_required(*last_required)));
+        if required {
+            *last_required = u32::try_from(step_idx).map_err(|_| {
+                Error::DatabaseSyncEngineError(
+                    "push batch exceeds maximum Hrana step index".to_string(),
+                )
+            })?;
+        }
+        Ok(step_idx)
+    };
+
+    push_step(
+        &mut sql_over_http_requests,
+        &mut last_required_step,
+        TURSO_SYNC_CREATE_TABLE.to_string(),
+        Vec::new(),
+        true,
+    )?;
 
     let mut rows_changed: i64 = 0;
     for (i, change) in batch_changes.iter().enumerate() {
@@ -3010,7 +3045,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         match transform_result {
             DatabaseRowTransformResult::Skip => panic!("Skip must be handled earlier"),
             DatabaseRowTransformResult::Rewrite(replay) => {
-                sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
+                push_step(
+                    &mut sql_over_http_requests,
+                    &mut last_required_step,
+                    replay.sql,
+                    convert_to_args(replay.values),
+                    true,
+                )?;
             }
             DatabaseRowTransformResult::Keep => {
                 let mut replay_info = generator.replay_info(ctx.coro, change).await?;
@@ -3037,61 +3078,53 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                         replay_info.query = rewritten;
                     }
                 }
-                match &change.change {
-                    DatabaseTapeRowChangeType::Delete { before, key } => {
-                        let values = generator.replay_delete_values(
+                let values = match &change.change {
+                    DatabaseTapeRowChangeType::Delete { before, key } => generator
+                        .replay_delete_values(
                             &replay_info,
                             change.id,
                             before.clone(),
                             key.clone(),
-                        )?;
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)))
-                    }
-                    DatabaseTapeRowChangeType::Insert { after } => {
-                        let values = generator.replay_values(
-                            &replay_info,
-                            replay_info.change_type,
-                            change.id,
-                            after.clone(),
-                            None,
-                        );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
-                    }
+                        )?,
+                    DatabaseTapeRowChangeType::Insert { after } => generator.replay_values(
+                        &replay_info,
+                        replay_info.change_type,
+                        change.id,
+                        after.clone(),
+                        None,
+                    ),
                     DatabaseTapeRowChangeType::Update {
                         after,
                         updates: Some(updates),
                         ..
-                    } => {
-                        let values = generator.replay_values(
-                            &replay_info,
-                            replay_info.change_type,
-                            change.id,
-                            after.clone(),
-                            Some(updates.clone()),
-                        );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
-                    }
+                    } => generator.replay_values(
+                        &replay_info,
+                        replay_info.change_type,
+                        change.id,
+                        after.clone(),
+                        Some(updates.clone()),
+                    ),
                     DatabaseTapeRowChangeType::Update {
                         after,
                         updates: None,
                         ..
-                    } => {
-                        let values = generator.replay_values(
-                            &replay_info,
-                            replay_info.change_type,
-                            change.id,
-                            after.clone(),
-                            None,
-                        );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
-                    }
-                }
+                    } => generator.replay_values(
+                        &replay_info,
+                        replay_info.change_type,
+                        change.id,
+                        after.clone(),
+                        None,
+                    ),
+                };
+                let step_idx = push_step(
+                    &mut sql_over_http_requests,
+                    &mut last_required_step,
+                    replay_info.query,
+                    convert_to_args(values),
+                    !is_alter_add_column,
+                )?;
                 if is_alter_add_column {
-                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
+                    add_column_step_indices.insert(step_idx);
                 }
             }
         }
@@ -3102,7 +3135,9 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         // update turso_sync_last_change_id table with new value before commit
         let next_change_id = last_change_id.unwrap_or(0);
         tracing::info!("push_logical_changes: client_id={client_id}, set pull_gen={source_pull_gen}, change_id={next_change_id}, rows_changed={rows_changed}");
-        sql_over_http_requests.push(step(
+        push_step(
+            &mut sql_over_http_requests,
+            &mut last_required_step,
             TURSO_SYNC_UPSERT_LAST_CHANGE_ID.to_string(),
             vec![
                 server_proto::Value::Text {
@@ -3115,9 +3150,30 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     value: next_change_id,
                 },
             ],
-        ));
+            true,
+        )?;
     }
-    sql_over_http_requests.push(step("COMMIT".to_string(), Vec::new()));
+    let commit_step_idx = push_step(
+        &mut sql_over_http_requests,
+        &mut last_required_step,
+        "COMMIT".to_string(),
+        Vec::new(),
+        true,
+    )?;
+    sql_over_http_requests.push(make_step(
+        "ROLLBACK".to_string(),
+        Vec::new(),
+        BatchCond::And(BatchCondList {
+            conds: vec![
+                in_tx(),
+                BatchCond::Not {
+                    cond: Box::new(BatchCond::Ok {
+                        step: last_required_step,
+                    }),
+                },
+            ],
+        }),
+    ));
 
     tracing::debug!("hrana request: {:?}", sql_over_http_requests);
     let replay_hrana_request = server_proto::PipelineReqBody {
@@ -3131,7 +3187,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         .into(),
     };
 
-    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
+    let _ = sql_execute_http(
+        ctx,
+        replay_hrana_request,
+        &add_column_step_indices,
+        Some(commit_step_idx),
+    )
+    .await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
 }
 
@@ -3553,6 +3615,7 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     request: server_proto::PipelineReqBody,
     ignored_step_indices: &std::collections::HashSet<usize>,
+    required_ok_step: Option<usize>,
 ) -> Result<Vec<StmtResult>> {
     let body = serde_json::to_vec(&request)?;
 
@@ -3570,6 +3633,7 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     let response: server_proto::PipelineRespBody = serde_json::from_slice(&response)?;
     tracing::debug!("hrana response: {:?}", response);
     let mut results = Vec::new();
+    let mut saw_batch = false;
     for result in response.results {
         match result {
             server_proto::StreamResult::Error { error } => {
@@ -3587,6 +3651,7 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
                     results.push(execute.result);
                 }
                 server_proto::StreamResponse::Batch(batch) => {
+                    saw_batch = true;
                     for (i, error) in batch.result.step_errors.iter().enumerate() {
                         if let Some(error) = error {
                             if ignored_step_indices.contains(&i) {
@@ -3598,12 +3663,30 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
                             }
                         }
                     }
+                    if let Some(required_idx) = required_ok_step {
+                        if batch
+                            .result
+                            .step_results
+                            .get(required_idx)
+                            .and_then(Option::as_ref)
+                            .is_none()
+                        {
+                            return Err(Error::DatabaseSyncEngineError(format!(
+                                "failed to execute sql: required batch step {required_idx} did not execute"
+                            )));
+                        }
+                    }
                     for result in batch.result.step_results.into_iter().flatten() {
                         results.push(result);
                     }
                 }
             },
         }
+    }
+    if required_ok_step.is_some() && !saw_batch {
+        return Err(Error::DatabaseSyncEngineError(
+            "failed to execute sql: missing batch response".to_string(),
+        ));
     }
     Ok(results)
 }
@@ -5702,6 +5785,949 @@ mod tests {
             fn data(&self) -> &[u8] {
                 &self.0
             }
+        }
+    }
+
+    mod send_push_batch_rollback {
+        use std::cell::RefCell;
+        use std::sync::{Arc, Mutex};
+
+        use bytes::Bytes;
+        use tempfile::NamedTempFile;
+
+        use crate::database_sync_engine::DatabaseSyncEngineOpts;
+        use crate::database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo};
+        use crate::database_sync_operations::{
+            push_logical_changes, SyncEngineIoStats, SyncOperationCtx,
+        };
+        use crate::database_tape::{DatabaseTape, DatabaseTapeOpts};
+        use crate::server_proto::{
+            BatchCond, BatchResult, BatchStreamResp, Col, Error as HranaError, ExecuteStreamResp,
+            PipelineReqBody, PipelineRespBody, Row, StmtResult, StreamRequest, StreamResponse,
+            StreamResult, Value as HranaValue,
+        };
+        use crate::types::{Coro, DatabaseRowMutation, DatabaseRowTransformResult};
+        use crate::Result;
+
+        struct BytesChunk(Vec<u8>);
+
+        impl DataPollResult<u8> for BytesChunk {
+            fn data(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        struct BytesCompletion(RefCell<Bytes>);
+
+        unsafe impl Sync for BytesCompletion {}
+
+        impl DataCompletion<u8> for BytesCompletion {
+            type DataPollResult = BytesChunk;
+
+            fn status(&self) -> Result<Option<u16>> {
+                Ok(Some(200))
+            }
+
+            fn poll_data(&self) -> Result<Option<Self::DataPollResult>> {
+                let mut data = self.0.borrow_mut();
+                if data.is_empty() {
+                    Ok(None)
+                } else {
+                    let len = data.len();
+                    let all = data.split_to(len);
+                    Ok(Some(BytesChunk(all.to_vec())))
+                }
+            }
+
+            fn is_done(&self) -> Result<bool> {
+                Ok(self.0.borrow().is_empty())
+            }
+        }
+
+        struct EmptyTransformChunk(Vec<DatabaseRowTransformResult>);
+
+        impl DataPollResult<DatabaseRowTransformResult> for EmptyTransformChunk {
+            fn data(&self) -> &[DatabaseRowTransformResult] {
+                &self.0
+            }
+        }
+
+        struct EmptyTransformCompletion;
+
+        impl DataCompletion<DatabaseRowTransformResult> for EmptyTransformCompletion {
+            type DataPollResult = EmptyTransformChunk;
+
+            fn status(&self) -> Result<Option<u16>> {
+                Ok(Some(200))
+            }
+
+            fn poll_data(&self) -> Result<Option<Self::DataPollResult>> {
+                Ok(None)
+            }
+
+            fn is_done(&self) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        fn to_core_value(v: &HranaValue) -> turso_core::Value {
+            match v {
+                HranaValue::Null | HranaValue::None => turso_core::Value::Null,
+                HranaValue::Integer { value } => turso_core::Value::from_i64(*value),
+                HranaValue::Float { value } => turso_core::Value::from_f64(*value),
+                HranaValue::Text { value } => turso_core::Value::build_text(value.clone()),
+                HranaValue::Blob { value } => turso_core::Value::Blob(value.to_vec()),
+            }
+        }
+
+        fn to_hrana_value(v: &turso_core::Value) -> HranaValue {
+            match v {
+                turso_core::Value::Null => HranaValue::Null,
+                turso_core::Value::Numeric(turso_core::Numeric::Integer(i)) => {
+                    HranaValue::Integer { value: *i }
+                }
+                turso_core::Value::Numeric(turso_core::Numeric::Float(f)) => HranaValue::Float {
+                    value: f64::from(*f),
+                },
+                turso_core::Value::Text(s) => HranaValue::Text {
+                    value: s.as_str().to_string(),
+                },
+                turso_core::Value::Blob(b) => HranaValue::Blob {
+                    value: b.clone().into(),
+                },
+            }
+        }
+
+        fn eval_cond(
+            cond: &BatchCond,
+            step_results: &[Option<StmtResult>],
+            step_errors: &[Option<HranaError>],
+            conn: &Arc<turso_core::Connection>,
+        ) -> bool {
+            match cond {
+                BatchCond::None => true,
+                BatchCond::Ok { step } => {
+                    let idx = *step as usize;
+                    idx < step_results.len() && step_results[idx].is_some()
+                }
+                BatchCond::Error { step } => {
+                    let idx = *step as usize;
+                    idx < step_errors.len() && step_errors[idx].is_some()
+                }
+                BatchCond::Not { cond } => !eval_cond(cond, step_results, step_errors, conn),
+                BatchCond::And(list) => list
+                    .conds
+                    .iter()
+                    .all(|c| eval_cond(c, step_results, step_errors, conn)),
+                BatchCond::Or(list) => list
+                    .conds
+                    .iter()
+                    .any(|c| eval_cond(c, step_results, step_errors, conn)),
+                BatchCond::IsAutocommit {} => conn.get_auto_commit(),
+            }
+        }
+
+        fn exec_core_stmt(
+            io: &Arc<dyn turso_core::IO>,
+            conn: &Arc<turso_core::Connection>,
+            sql: &str,
+            args: &[HranaValue],
+            want_rows: bool,
+        ) -> std::result::Result<StmtResult, HranaError> {
+            let mut stmt = conn.prepare(sql).map_err(|e| HranaError {
+                message: e.to_string(),
+                code: "SQL_INPUT_ERROR".to_string(),
+            })?;
+            for (i, arg) in args.iter().enumerate() {
+                stmt.bind_at((i + 1).try_into().unwrap(), to_core_value(arg))
+                    .map_err(|e| HranaError {
+                        message: e.to_string(),
+                        code: "SQL_INPUT_ERROR".to_string(),
+                    })?;
+            }
+            let mut rows = Vec::new();
+            let mut cols = Vec::new();
+            loop {
+                match stmt.step().map_err(|e| HranaError {
+                    message: e.to_string(),
+                    code: "SQL_INPUT_ERROR".to_string(),
+                })? {
+                    turso_core::StepResult::IO | turso_core::StepResult::Yield => {
+                        io.step().unwrap();
+                    }
+                    turso_core::StepResult::Row => {
+                        if want_rows {
+                            if cols.is_empty() {
+                                for c in 0..stmt.num_columns() {
+                                    cols.push(Col {
+                                        name: Some(stmt.get_column_name(c).to_string()),
+                                        decltype: None,
+                                    });
+                                }
+                            }
+                            let values = stmt
+                                .row()
+                                .unwrap()
+                                .get_values()
+                                .map(to_hrana_value)
+                                .collect();
+                            rows.push(Row { values });
+                        }
+                    }
+                    turso_core::StepResult::Done => break,
+                    turso_core::StepResult::Interrupt | turso_core::StepResult::Busy => {
+                        return Err(HranaError {
+                            message: "busy".to_string(),
+                            code: "SQLITE_BUSY".to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(StmtResult {
+                cols,
+                rows,
+                affected_row_count: 0,
+                last_insert_rowid: None,
+                replication_index: None,
+                rows_read: 0,
+                rows_written: 0,
+                query_duration_ms: 0.0,
+            })
+        }
+
+        struct HranaPipelineIo {
+            io: Arc<dyn turso_core::IO>,
+            remote_conn: Arc<turso_core::Connection>,
+            recorded_batches: Mutex<Vec<(Vec<String>, BatchResult)>>,
+            recorded_request_bodies: Mutex<Vec<serde_json::Value>>,
+            fail_begin_immediate: bool,
+        }
+
+        impl HranaPipelineIo {
+            fn new(io: Arc<dyn turso_core::IO>, remote_conn: Arc<turso_core::Connection>) -> Self {
+                Self {
+                    io,
+                    remote_conn,
+                    recorded_batches: Mutex::new(Vec::new()),
+                    recorded_request_bodies: Mutex::new(Vec::new()),
+                    fail_begin_immediate: false,
+                }
+            }
+        }
+
+        impl SyncEngineIo for HranaPipelineIo {
+            type DataCompletionBytes = BytesCompletion;
+            type DataCompletionTransform = EmptyTransformCompletion;
+
+            fn full_read(&self, _path: &str) -> Result<Self::DataCompletionBytes> {
+                panic!("full_read not used")
+            }
+
+            fn full_write(
+                &self,
+                _path: &str,
+                _content: Vec<u8>,
+            ) -> Result<Self::DataCompletionBytes> {
+                panic!("full_write not used")
+            }
+
+            fn transform(
+                &self,
+                _mutations: Vec<DatabaseRowMutation>,
+            ) -> Result<Self::DataCompletionTransform> {
+                panic!("transform not used")
+            }
+
+            fn http(
+                &self,
+                _url: Option<&str>,
+                _method: &str,
+                path: &str,
+                body: Option<Vec<u8>>,
+                _headers: &[(&str, &str)],
+            ) -> Result<Self::DataCompletionBytes> {
+                assert_eq!(path, "/v2/pipeline");
+                let raw = body.unwrap_or_default();
+                self.recorded_request_bodies
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&raw).unwrap());
+                let req: PipelineReqBody = serde_json::from_slice(&raw).unwrap();
+                let mut results = Vec::new();
+                for stream_req in req.requests {
+                    match stream_req {
+                        StreamRequest::Execute(exec) => {
+                            let sql = exec.stmt.sql.unwrap_or_default();
+                            match exec_core_stmt(
+                                &self.io,
+                                &self.remote_conn,
+                                &sql,
+                                &exec.stmt.args,
+                                exec.stmt.want_rows.unwrap_or(true),
+                            ) {
+                                Ok(result) => results.push(StreamResult::Ok {
+                                    response: StreamResponse::Execute(ExecuteStreamResp { result }),
+                                }),
+                                Err(error) => results.push(StreamResult::Error { error }),
+                            }
+                        }
+                        StreamRequest::Batch(batch_req) => {
+                            let mut step_results = Vec::new();
+                            let mut step_errors = Vec::new();
+                            let mut step_sqls = Vec::new();
+                            for step in batch_req.batch.steps {
+                                let sql = step.stmt.sql.clone().unwrap_or_default();
+                                step_sqls.push(sql.clone());
+                                let should_run = match step.condition.as_ref() {
+                                    None => true,
+                                    Some(cond) => eval_cond(
+                                        cond,
+                                        &step_results,
+                                        &step_errors,
+                                        &self.remote_conn,
+                                    ),
+                                };
+                                if should_run {
+                                    let exec_res =
+                                        if self.fail_begin_immediate && sql == "BEGIN IMMEDIATE" {
+                                            Err(HranaError {
+                                                message: "database is locked".to_string(),
+                                                code: "SQLITE_BUSY".to_string(),
+                                            })
+                                        } else {
+                                            exec_core_stmt(
+                                                &self.io,
+                                                &self.remote_conn,
+                                                &sql,
+                                                &step.stmt.args,
+                                                step.stmt.want_rows.unwrap_or(true),
+                                            )
+                                        };
+                                    match exec_res {
+                                        Ok(res) => {
+                                            step_results.push(Some(res));
+                                            step_errors.push(None);
+                                        }
+                                        Err(err) => {
+                                            step_results.push(None);
+                                            step_errors.push(Some(err));
+                                        }
+                                    }
+                                } else {
+                                    step_results.push(None);
+                                    step_errors.push(None);
+                                }
+                            }
+                            let batch_result = BatchResult {
+                                step_results,
+                                step_errors,
+                                replication_index: None,
+                            };
+                            self.recorded_batches
+                                .lock()
+                                .unwrap()
+                                .push((step_sqls, batch_result.clone()));
+                            results.push(StreamResult::Ok {
+                                response: StreamResponse::Batch(BatchStreamResp {
+                                    result: batch_result,
+                                }),
+                            });
+                        }
+                        StreamRequest::None => {}
+                    }
+                }
+                let resp = PipelineRespBody {
+                    baton: None,
+                    base_url: None,
+                    results,
+                };
+                Ok(BytesCompletion(RefCell::new(
+                    serde_json::to_vec(&resp).unwrap().into(),
+                )))
+            }
+
+            fn add_io_callback(&self, _callback: Box<dyn FnMut() -> bool + Send>) {}
+            fn step_io_callbacks(&self) {}
+        }
+
+        fn test_opts() -> DatabaseSyncEngineOpts {
+            DatabaseSyncEngineOpts {
+                remote_url: Some("https://example.com".to_string()),
+                client_name: "test-client".to_string(),
+                tables_ignore: Vec::new(),
+                use_transform: false,
+                wal_pull_batch_size: 0,
+                long_poll_timeout: None,
+                protocol_version_hint: crate::types::DatabaseSyncEngineProtocolVersion::V1,
+                bootstrap_if_empty: false,
+                reserved_bytes: 0,
+                db_opts: turso_core::DatabaseOpts::default(),
+                partial_sync_opts: None,
+                remote_encryption_key: None,
+                push_operations_threshold: None,
+                pull_bytes_threshold: None,
+                logical_mvcc_pull: None,
+            }
+        }
+
+        fn query_i64(
+            io: &Arc<dyn turso_core::IO>,
+            conn: &Arc<turso_core::Connection>,
+            sql: &str,
+        ) -> i64 {
+            let res = exec_core_stmt(io, conn, sql, &[], true).unwrap();
+            match &res.rows[0].values[0] {
+                HranaValue::Integer { value } => *value,
+                other => panic!("expected integer from `{sql}`, got {other:?}"),
+            }
+        }
+
+        fn run_push(
+            io: &Arc<dyn turso_core::IO>,
+            http_io: Arc<HranaPipelineIo>,
+            source: Arc<DatabaseTape>,
+        ) -> Result<(i64, i64, i64)> {
+            let stats = SyncEngineIoStats::new(http_io);
+            let opts = test_opts();
+            let mut gen = genawaiter::sync::Gen::new(move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let ctx = SyncOperationCtx::new(
+                    &coro,
+                    &stats,
+                    Some("https://example.com".to_string()),
+                    None,
+                );
+                push_logical_changes(&ctx, &source, "client-1", &opts).await
+            });
+            loop {
+                match gen.resume_with(Ok(())) {
+                    genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                    genawaiter::GeneratorState::Complete(res) => break res,
+                }
+            }
+        }
+
+        fn open_source_tape(io: &Arc<dyn turso_core::IO>, path: &str) -> Arc<DatabaseTape> {
+            let local_db = turso_core::Database::open_file(io.clone(), path).unwrap();
+            Arc::new(DatabaseTape::new_with_opts(
+                local_db,
+                DatabaseTapeOpts {
+                    cdc_table: None,
+                    cdc_mode: Some("full".to_string()),
+                    disable_auto_checkpoint: true,
+                },
+            ))
+        }
+
+        #[test]
+        fn failed_required_step_rolls_back_earlier_writes_and_skips_last_change_id() {
+            let local_file = NamedTempFile::new().unwrap();
+            let remote_file = NamedTempFile::new().unwrap();
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+
+            // Seed both databases with t1, t2, t3 before enabling CDC, except
+            // remote t2 lacks the `extra` column so inserting into t2 fails on push.
+            {
+                let seed_local = turso_core::Database::open_file(
+                    io.clone(),
+                    local_file.path().to_str().unwrap(),
+                )
+                .unwrap();
+                let conn = seed_local.connect().unwrap();
+                conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+                conn.execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT, extra TEXT)")
+                    .unwrap();
+                conn.execute("CREATE TABLE t3(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+            }
+
+            let remote_db =
+                turso_core::Database::open_file(io.clone(), remote_file.path().to_str().unwrap())
+                    .unwrap();
+            let remote_conn = remote_db.connect().unwrap();
+            remote_conn
+                .execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+            remote_conn
+                .execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+            remote_conn
+                .execute("CREATE TABLE t3(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+
+            let source = open_source_tape(&io, local_file.path().to_str().unwrap());
+
+            // Record valid write -> failing write -> valid write on local CDC.
+            {
+                let mut gen = genawaiter::sync::Gen::new({
+                    let source = source.clone();
+                    move |coro| async move {
+                        let coro: Coro<()> = coro.into();
+                        let conn = source.connect(&coro).await.unwrap();
+                        conn.execute("INSERT INTO t1 VALUES (1, 'before')").unwrap();
+                        conn.execute("INSERT INTO t2 VALUES (1, 'middle', 'dropped')")
+                            .unwrap();
+                        conn.execute("INSERT INTO t3 VALUES (1, 'after')").unwrap();
+                    }
+                });
+                while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+                    io.step().unwrap();
+                }
+            }
+
+            let http_io = Arc::new(HranaPipelineIo::new(io.clone(), remote_conn.clone()));
+            let err = run_push(&io, http_io.clone(), source.clone()).unwrap_err();
+            assert!(
+                err.to_string().contains("failed to execute sql"),
+                "unexpected error: {err}"
+            );
+
+            // Transaction must have rolled back cleanly: no partial commits,
+            // no turso_sync_last_change_id update, and connection back in autocommit.
+            assert!(
+                remote_conn.get_auto_commit(),
+                "remote connection must return to autocommit after failed batch"
+            );
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t1"), 0);
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t2"), 0);
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t3"), 0);
+            assert_eq!(
+                query_i64(
+                    &io,
+                    &remote_conn,
+                    "SELECT count(*) FROM sqlite_schema WHERE name = 'turso_sync_last_change_id'"
+                ),
+                0,
+                "CREATE TABLE + UPSERT for turso_sync_last_change_id must be rolled back"
+            );
+
+            // Inspect the push batch (index 1; index 0 was fetch_last_change_id).
+            let batches = http_io.recorded_batches.lock().unwrap();
+            let (sqls, res) = batches.last().unwrap();
+            let commit_idx = sqls.iter().position(|s| s == "COMMIT").unwrap();
+            let rollback_idx = sqls.iter().position(|s| s == "ROLLBACK").unwrap();
+            assert!(
+                res.step_results[commit_idx].is_none(),
+                "COMMIT must be skipped after a required step fails"
+            );
+            assert!(
+                res.step_results[rollback_idx].is_some(),
+                "ROLLBACK must execute when a required step fails in a transaction"
+            );
+            drop(batches);
+
+            // Verify Hrana v3 wire JSON for BatchCond::And / Not / IsAutocommit / Ok.
+            let bodies = http_io.recorded_request_bodies.lock().unwrap();
+            let steps = bodies.last().unwrap()["requests"][0]["batch"]["steps"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                steps[1]["condition"],
+                serde_json::json!({
+                    "type": "and",
+                    "conds": [
+                        {"type": "not", "cond": {"type": "is_autocommit"}},
+                        {"type": "ok", "step": 0}
+                    ]
+                })
+            );
+            assert_eq!(
+                steps[rollback_idx]["condition"],
+                serde_json::json!({
+                    "type": "and",
+                    "conds": [
+                        {"type": "not", "cond": {"type": "is_autocommit"}},
+                        {"type": "not", "cond": {"type": "ok", "step": commit_idx}}
+                    ]
+                })
+            );
+            drop(bodies);
+
+            // Once the remote schema matches, retrying the push commits all three writes.
+            remote_conn
+                .execute("ALTER TABLE t2 ADD COLUMN extra TEXT")
+                .unwrap();
+            let (pull_gen, _, last_change_id) =
+                run_push(&io, http_io.clone(), source.clone()).unwrap();
+            assert_eq!(pull_gen, 0);
+            assert!(last_change_id > 0);
+            assert!(remote_conn.get_auto_commit());
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t1"), 1);
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t2"), 1);
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t3"), 1);
+            assert_eq!(
+                query_i64(
+                    &io,
+                    &remote_conn,
+                    "SELECT change_id FROM turso_sync_last_change_id WHERE client_id = 'client-1'"
+                ),
+                last_change_id
+            );
+        }
+
+        #[test]
+        fn tolerated_alter_table_add_column_error_still_commits_batch() {
+            let local_file = NamedTempFile::new().unwrap();
+            let remote_file = NamedTempFile::new().unwrap();
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+
+            {
+                let seed_local = turso_core::Database::open_file(
+                    io.clone(),
+                    local_file.path().to_str().unwrap(),
+                )
+                .unwrap();
+                let conn = seed_local.connect().unwrap();
+                conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+            }
+
+            let remote_db =
+                turso_core::Database::open_file(io.clone(), remote_file.path().to_str().unwrap())
+                    .unwrap();
+            let remote_conn = remote_db.connect().unwrap();
+            // Remote already has `extra`, so replaying `ALTER TABLE t1 ADD COLUMN extra TEXT` errors.
+            remote_conn
+                .execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT, extra TEXT)")
+                .unwrap();
+
+            let source = open_source_tape(&io, local_file.path().to_str().unwrap());
+
+            {
+                let mut gen = genawaiter::sync::Gen::new({
+                    let source = source.clone();
+                    move |coro| async move {
+                        let coro: Coro<()> = coro.into();
+                        let conn = source.connect(&coro).await.unwrap();
+                        conn.execute("ALTER TABLE t1 ADD COLUMN extra TEXT")
+                            .unwrap();
+                        conn.execute("INSERT INTO t1 VALUES (1, 'ok', 'v')")
+                            .unwrap();
+                    }
+                });
+                while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+                    io.step().unwrap();
+                }
+            }
+
+            let http_io = Arc::new(HranaPipelineIo::new(io.clone(), remote_conn.clone()));
+            let (_, _, last_change_id) = run_push(&io, http_io.clone(), source).unwrap();
+            assert!(last_change_id > 0);
+            assert!(remote_conn.get_auto_commit());
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t1"), 1);
+            assert_eq!(
+                query_i64(
+                    &io,
+                    &remote_conn,
+                    "SELECT change_id FROM turso_sync_last_change_id WHERE client_id = 'client-1'"
+                ),
+                last_change_id
+            );
+
+            let batches = http_io.recorded_batches.lock().unwrap();
+            let (sqls, res) = batches.last().unwrap();
+            let alter_idx = sqls
+                .iter()
+                .position(|s| s.to_ascii_uppercase().contains("ALTER TABLE"))
+                .unwrap();
+            let commit_idx = sqls.iter().position(|s| s == "COMMIT").unwrap();
+            let rollback_idx = sqls.iter().position(|s| s == "ROLLBACK").unwrap();
+            assert!(
+                res.step_errors[alter_idx].is_some(),
+                "ALTER TABLE ADD COLUMN should error on duplicate column"
+            );
+            assert!(res.step_results[commit_idx].is_some());
+            assert!(res.step_results[rollback_idx].is_none());
+        }
+
+        #[test]
+        fn required_step_failure_after_tolerated_add_column_still_rolls_back() {
+            let local_file = NamedTempFile::new().unwrap();
+            let remote_file = NamedTempFile::new().unwrap();
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+
+            {
+                let seed_local = turso_core::Database::open_file(
+                    io.clone(),
+                    local_file.path().to_str().unwrap(),
+                )
+                .unwrap();
+                let conn = seed_local.connect().unwrap();
+                conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+                conn.execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT, extra TEXT)")
+                    .unwrap();
+                conn.execute("CREATE TABLE t3(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+            }
+
+            let remote_db =
+                turso_core::Database::open_file(io.clone(), remote_file.path().to_str().unwrap())
+                    .unwrap();
+            let remote_conn = remote_db.connect().unwrap();
+            remote_conn
+                .execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT, extra TEXT)")
+                .unwrap();
+            remote_conn
+                .execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+            remote_conn
+                .execute("CREATE TABLE t3(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+
+            let source = open_source_tape(&io, local_file.path().to_str().unwrap());
+
+            {
+                let mut gen = genawaiter::sync::Gen::new({
+                    let source = source.clone();
+                    move |coro| async move {
+                        let coro: Coro<()> = coro.into();
+                        let conn = source.connect(&coro).await.unwrap();
+                        conn.execute("INSERT INTO t1 VALUES (1, 'before')").unwrap();
+                        conn.execute("ALTER TABLE t1 ADD COLUMN extra TEXT")
+                            .unwrap();
+                        conn.execute("INSERT INTO t2 VALUES (1, 'middle', 'dropped')")
+                            .unwrap();
+                        conn.execute("INSERT INTO t3 VALUES (1, 'after')").unwrap();
+                    }
+                });
+                while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+                    io.step().unwrap();
+                }
+            }
+
+            let http_io = Arc::new(HranaPipelineIo::new(io.clone(), remote_conn.clone()));
+            let err = run_push(&io, http_io, source).unwrap_err();
+            assert!(
+                err.to_string().contains("failed to execute sql"),
+                "unexpected error: {err}"
+            );
+            assert!(remote_conn.get_auto_commit());
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t1"), 0);
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t3"), 0);
+            assert_eq!(
+                query_i64(
+                    &io,
+                    &remote_conn,
+                    "SELECT count(*) FROM sqlite_schema WHERE name = 'turso_sync_last_change_id'"
+                ),
+                0
+            );
+        }
+
+        #[test]
+        fn skipped_commit_after_tolerated_step_is_rejected() {
+            struct SkippedCommitIo {
+                calls: Mutex<usize>,
+            }
+
+            impl SyncEngineIo for SkippedCommitIo {
+                type DataCompletionBytes = BytesCompletion;
+                type DataCompletionTransform = EmptyTransformCompletion;
+
+                fn full_read(&self, _path: &str) -> Result<Self::DataCompletionBytes> {
+                    panic!("full_read not used")
+                }
+
+                fn full_write(
+                    &self,
+                    _path: &str,
+                    _content: Vec<u8>,
+                ) -> Result<Self::DataCompletionBytes> {
+                    panic!("full_write not used")
+                }
+
+                fn transform(
+                    &self,
+                    _mutations: Vec<DatabaseRowMutation>,
+                ) -> Result<Self::DataCompletionTransform> {
+                    panic!("transform not used")
+                }
+
+                fn http(
+                    &self,
+                    _url: Option<&str>,
+                    _method: &str,
+                    _path: &str,
+                    body: Option<Vec<u8>>,
+                    _headers: &[(&str, &str)],
+                ) -> Result<Self::DataCompletionBytes> {
+                    let mut calls = self.calls.lock().unwrap();
+                    let call_idx = *calls;
+                    *calls += 1;
+                    let req: PipelineReqBody =
+                        serde_json::from_slice(&body.unwrap_or_default()).unwrap();
+                    let resp = if call_idx == 0 {
+                        // fetch_last_change_id -> no such table
+                        PipelineRespBody {
+                            baton: None,
+                            base_url: None,
+                            results: vec![StreamResult::Ok {
+                                response: StreamResponse::Batch(BatchStreamResp {
+                                    result: BatchResult {
+                                        step_results: vec![None],
+                                        step_errors: vec![Some(HranaError {
+                                            message: "no such table: turso_sync_last_change_id"
+                                                .to_string(),
+                                            code: "SQL_INPUT_ERROR".to_string(),
+                                        })],
+                                        replication_index: None,
+                                    },
+                                }),
+                            }],
+                        }
+                    } else {
+                        let StreamRequest::Batch(batch_req) = &req.requests[0] else {
+                            panic!("expected batch request");
+                        };
+                        let n = batch_req.batch.steps.len();
+                        let mut step_results = vec![None; n];
+                        let mut step_errors = vec![None; n];
+                        // BEGIN and CREATE TABLE succeed; ALTER TABLE ADD COLUMN (step 2) fails
+                        // and leaves the connection in autocommit so all later steps (including
+                        // COMMIT) are skipped.
+                        step_results[0] = Some(StmtResult::default());
+                        step_results[1] = Some(StmtResult::default());
+                        step_errors[2] = Some(HranaError {
+                            message: "simulated transaction abort".to_string(),
+                            code: "SQLITE_ABORT".to_string(),
+                        });
+                        PipelineRespBody {
+                            baton: None,
+                            base_url: None,
+                            results: vec![StreamResult::Ok {
+                                response: StreamResponse::Batch(BatchStreamResp {
+                                    result: BatchResult {
+                                        step_results,
+                                        step_errors,
+                                        replication_index: None,
+                                    },
+                                }),
+                            }],
+                        }
+                    };
+                    Ok(BytesCompletion(RefCell::new(
+                        serde_json::to_vec(&resp).unwrap().into(),
+                    )))
+                }
+
+                fn add_io_callback(&self, _callback: Box<dyn FnMut() -> bool + Send>) {}
+                fn step_io_callbacks(&self) {}
+            }
+
+            let local_file = NamedTempFile::new().unwrap();
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+            {
+                let seed_local = turso_core::Database::open_file(
+                    io.clone(),
+                    local_file.path().to_str().unwrap(),
+                )
+                .unwrap();
+                let conn = seed_local.connect().unwrap();
+                conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+            }
+            let source = open_source_tape(&io, local_file.path().to_str().unwrap());
+            {
+                let mut gen = genawaiter::sync::Gen::new({
+                    let source = source.clone();
+                    move |coro| async move {
+                        let coro: Coro<()> = coro.into();
+                        let conn = source.connect(&coro).await.unwrap();
+                        conn.execute("ALTER TABLE t1 ADD COLUMN extra TEXT")
+                            .unwrap();
+                    }
+                });
+                while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+                    io.step().unwrap();
+                }
+            }
+
+            let stats = SyncEngineIoStats::new(Arc::new(SkippedCommitIo {
+                calls: Mutex::new(0),
+            }));
+            let opts = test_opts();
+            let mut gen = genawaiter::sync::Gen::new(move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let ctx = SyncOperationCtx::new(
+                    &coro,
+                    &stats,
+                    Some("https://example.com".to_string()),
+                    None,
+                );
+                push_logical_changes(&ctx, &source, "client-1", &opts).await
+            });
+            let result = loop {
+                match gen.resume_with(Ok(())) {
+                    genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                    genawaiter::GeneratorState::Complete(res) => break res,
+                }
+            };
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("did not execute"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn begin_immediate_failure_skips_body_commit_and_rollback() {
+            let local_file = NamedTempFile::new().unwrap();
+            let remote_file = NamedTempFile::new().unwrap();
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+
+            {
+                let seed_local = turso_core::Database::open_file(
+                    io.clone(),
+                    local_file.path().to_str().unwrap(),
+                )
+                .unwrap();
+                let conn = seed_local.connect().unwrap();
+                conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                    .unwrap();
+            }
+
+            let remote_db =
+                turso_core::Database::open_file(io.clone(), remote_file.path().to_str().unwrap())
+                    .unwrap();
+            let remote_conn = remote_db.connect().unwrap();
+            remote_conn
+                .execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+
+            let source = open_source_tape(&io, local_file.path().to_str().unwrap());
+            {
+                let mut gen = genawaiter::sync::Gen::new({
+                    let source = source.clone();
+                    move |coro| async move {
+                        let coro: Coro<()> = coro.into();
+                        let conn = source.connect(&coro).await.unwrap();
+                        conn.execute("INSERT INTO t1 VALUES (1, 'pending')")
+                            .unwrap();
+                    }
+                });
+                while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+                    io.step().unwrap();
+                }
+            }
+
+            let mut http_io = HranaPipelineIo::new(io.clone(), remote_conn.clone());
+            http_io.fail_begin_immediate = true;
+            let http_io = Arc::new(http_io);
+            let err = run_push(&io, http_io.clone(), source).unwrap_err();
+            assert!(
+                err.to_string().contains("database is locked"),
+                "unexpected error: {err}"
+            );
+            assert!(remote_conn.get_auto_commit());
+            assert_eq!(query_i64(&io, &remote_conn, "SELECT count(*) FROM t1"), 0);
+
+            let batches = http_io.recorded_batches.lock().unwrap();
+            let (_, res) = batches.last().unwrap();
+            assert!(res.step_errors[0].is_some());
+            assert!(res.step_results[1..].iter().all(Option::is_none));
+            assert!(res.step_errors[1..].iter().all(Option::is_none));
         }
     }
 }
