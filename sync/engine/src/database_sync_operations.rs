@@ -34,7 +34,7 @@ use crate::{
         PullUpdatesRespProtoBody, PullUpdatesStreamKind, Stmt, StmtResult, StreamRequest,
     },
     types::{
-        parse_bin_record, Coro, DatabasePullRevision, DatabaseRowMutation,
+        parse_bin_record, Coro, DatabasePullRevision,
         DatabaseRowTransformResult, DatabaseSchemaKind, DatabaseSchemaReplay,
         DatabaseStatementReplay, DatabaseSyncEngineProtocolVersion, DatabaseTapeOperation,
         DatabaseTapeRowChange, DatabaseTapeRowChangeType, DbSyncInfo, DbSyncStatus,
@@ -3984,7 +3984,7 @@ mod tests {
             PullUpdatesRespProtoBody, PullUpdatesStreamKind,
         },
         types::{
-            parse_bin_record, Coro, DatabasePullRevision, DatabaseRowMutation,
+            parse_bin_record, Coro, DatabasePullRevision,
             DatabaseRowTransformResult, DatabaseSchemaReplay, DatabaseTapeOperation,
             DatabaseTapeRowChange, DatabaseTapeRowChangeType,
         },
@@ -5505,11 +5505,12 @@ mod tests {
         })?;
         let temp_file = NamedTempFile::new()?;
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
-        let db = turso_core::Database::open(
+        let db = turso_core::Database::open_file_with_flags(
             io.clone(),
             temp_file.path().to_str().unwrap(),
-            turso_core::OpenOptions::new(Arc::new(SqliteDialect))
-                .db_opts(turso_core::DatabaseOpts::new().with_generated_columns(true)),
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new().with_generated_columns(true),
+            None,
         )?;
         let db = Arc::new(DatabaseTape::new(db));
         let query = query.to_string();

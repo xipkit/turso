@@ -3230,8 +3230,6 @@ mod tests {
             }
         }
     }
-        assert_eq!(rows, vec![vec![text("a"), text("Hello")]]);
-    }
 
     #[test]
     pub fn test_schema_refresh_of_table_with_generated_column_adds_missing_column() {
