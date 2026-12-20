@@ -1819,11 +1819,45 @@ pub fn translate_alter_table(
                 ));
             }
 
+            // The new definition replaces the old one in the stored CREATE TABLE and
+            // cannot have a PRIMARY KEY or UNIQUE, so one written in the old column,
+            // including an INTEGER PRIMARY KEY, would be lost.
+            if !rename {
+                let old_column = &btree.columns()[column_index];
+                if old_column.primary_key() && btree.primary_key_is_inline {
+                    return Err(LimboError::ParseError(
+                        "PRIMARY KEY constraint cannot be altered".to_string(),
+                    ));
+                }
+                if old_column.unique() {
+                    return Err(LimboError::ParseError(
+                        "UNIQUE constraint cannot be altered".to_string(),
+                    ));
+                }
+            }
+
             let (rewrites_physical_layout, replacement_column) = match rename {
                 true => (false, None),
                 false => {
-                    let replacement_column = Column::try_from(&definition)?;
+                    let replacement_column = btree.column_for_alter(column_index, &definition)?;
                     let old_column = &btree.columns()[column_index];
+                    // Switching between a rowid alias and a key with an automatic
+                    // index would need that index created or dropped.
+                    if old_column.primary_key()
+                        && !btree.primary_key_is_inline
+                        && old_column.is_rowid_alias() != replacement_column.is_rowid_alias()
+                    {
+                        return Err(LimboError::ParseError(
+                            "PRIMARY KEY constraint cannot be altered".to_string(),
+                        ));
+                    }
+                    // The column cannot start or stop being the rowid: the new definition
+                    // has no PRIMARY KEY, a column with an inline one was rejected above,
+                    // and a table-level one was checked just now.
+                    turso_assert_eq!(
+                        old_column.is_rowid_alias(),
+                        replacement_column.is_rowid_alias()
+                    );
                     let becomes_generated =
                         !old_column.is_generated() && replacement_column.is_generated();
                     // Toggling the virtual-generated bit changes whether the column

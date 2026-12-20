@@ -3824,4 +3824,101 @@ mod tests {
     fn text(value: &str) -> turso_core::Value {
         turso_core::Value::from_text(value.to_string())
     }
+
+    #[test]
+    fn test_schema_refresh_preserves_primary_key_across_drop_column_and_delete_replay() {
+        for remote_sql in [
+            "CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id))",
+            "CREATE TABLE users (id TEXT NOT NULL PRIMARY KEY, email TEXT NOT NULL)",
+        ] {
+            for local_sql in [
+                "CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, workos_user_id TEXT, PRIMARY KEY (id))",
+                "CREATE TABLE users (id TEXT NOT NULL PRIMARY KEY, email TEXT NOT NULL, workos_user_id TEXT)",
+            ] {
+                let rows = replay_on_table_with_generated_columns(
+                    &[
+                        local_sql,
+                        "INSERT INTO users (id, email, workos_user_id) VALUES ('u1', 'a@example.test', 'w1')",
+                        "INSERT INTO users (id, email, workos_user_id) VALUES ('u2', 'b@example.test', 'w2')",
+                    ],
+                    vec![
+                        DatabaseTapeOperation::SchemaReplay(DatabaseSchemaReplay::Refresh {
+                            kind: DatabaseSchemaKind::Table,
+                            name: "users".to_string(),
+                            sql: remote_sql.to_string(),
+                        }),
+                        DatabaseTapeOperation::RowChange(DatabaseTapeRowChange {
+                            change_id: 0,
+                            change_time: 0,
+                            change: DatabaseTapeRowChangeType::Delete {
+                                before: crate::alloc::vec![],
+                                key: Some(crate::alloc::vec![text("u1")]),
+                            },
+                            table_name: "users".to_string(),
+                            id: 99,
+                        }),
+                    ],
+                    "SELECT id, email FROM users ORDER BY id",
+                )
+                .expect("Refresh followed by PK-projected DELETE must succeed");
+                assert_eq!(rows, vec![vec![text("u2"), text("b@example.test")]]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_alter_column_rejects_dropping_inline_pk_and_unique_and_keeps_table_pk() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file_with_flags(
+            io.clone(),
+            temp_file.path().to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+            None,
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE inline_pk (id TEXT PRIMARY KEY, tag TEXT UNIQUE, val TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE inline_int_pk (id INTEGER PRIMARY KEY, val TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE table_pk (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id))")
+            .unwrap();
+
+        assert!(conn
+            .execute("ALTER TABLE inline_pk ALTER COLUMN id TO id TEXT")
+            .is_err());
+        assert!(conn
+            .execute("ALTER TABLE inline_pk ALTER COLUMN tag TO tag TEXT")
+            .is_err());
+        assert!(conn
+            .execute("ALTER TABLE inline_int_pk ALTER COLUMN id TO id INTEGER")
+            .is_err());
+
+        conn.execute("ALTER TABLE table_pk ALTER COLUMN id TO id TEXT NOT NULL DEFAULT ''")
+            .unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info('table_pk')").unwrap();
+        let mut pk_row = None;
+        loop {
+            match stmt.step().unwrap() {
+                turso_core::StepResult::IO => io.step().unwrap(),
+                turso_core::StepResult::Row => {
+                    let vals = stmt
+                        .row()
+                        .unwrap()
+                        .get_values()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if vals.get(1) == Some(&text("id")) {
+                        pk_row = Some(vals);
+                    }
+                }
+                turso_core::StepResult::Done => break,
+                other => panic!("unexpected step result: {other:?}"),
+            }
+        }
+        let row = pk_row.unwrap();
+        assert_eq!(row[5], turso_core::Value::from_i64(1));
+    }
 }

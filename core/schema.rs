@@ -1954,6 +1954,7 @@ impl Schema {
                 root_page: main_root,
                 columns: cols,
                 primary_key_columns: vec![],
+                primary_key_is_inline: false,
                 has_rowid: true,
                 is_strict: false,
                 has_autoincrement: false,
@@ -2617,6 +2618,7 @@ impl TryClone for UniqueSet {
             columns: self.columns.try_clone()?,
             collations: self.collations.try_clone()?,
             is_primary_key: self.is_primary_key,
+            is_inline: self.is_inline,
             conflict_clause: self.conflict_clause,
         })
     }
@@ -2681,6 +2683,7 @@ impl TryClone for BTreeTable {
             root_page: self.root_page,
             name: self.name.clone(),
             primary_key_columns: self.primary_key_columns.try_clone()?,
+            primary_key_is_inline: self.primary_key_is_inline,
             columns: self.columns.try_clone()?,
             has_rowid: self.has_rowid,
             is_strict: self.is_strict,
@@ -3075,6 +3078,8 @@ pub struct UniqueSet {
     /// falls back to the column definition's collation.
     pub collations: Vec<Option<CollationSeq>>,
     pub is_primary_key: bool,
+    /// True if declared as an inline column constraint rather than a table-level constraint.
+    pub is_inline: bool,
     pub conflict_clause: Option<ResolveType>,
 }
 
@@ -3223,6 +3228,7 @@ pub struct BTreeTable {
     pub root_page: i64,
     pub name: String,
     pub primary_key_columns: Vec<(String, SortOrder)>,
+    pub primary_key_is_inline: bool,
     columns: Vec<Column>,
     pub has_rowid: bool,
     pub is_strict: bool,
@@ -3283,12 +3289,20 @@ impl BTreeTable {
     ) -> Self {
         let has_virtual_columns = columns.iter().any(|c| c.is_virtual_generated());
         let has_rowid = characteristics.contains(BTreeCharacteristics::HAS_ROWID);
+        let primary_key_is_inline = unique_sets
+            .iter()
+            .find(|set| set.is_primary_key)
+            .map_or_else(
+                || primary_key_columns.len() == 1 && columns.iter().any(|c| c.primary_key()),
+                |set| set.is_inline,
+            );
         let logical_to_physical_map =
             Self::build_logical_to_physical_map(&columns, &primary_key_columns, has_rowid);
         Self {
             root_page,
             name,
             primary_key_columns,
+            primary_key_is_inline,
             columns,
             has_rowid,
             is_strict: characteristics.contains(BTreeCharacteristics::STRICT),
@@ -3470,6 +3484,40 @@ impl BTreeTable {
         Ok(())
     }
 
+    /// Builds the column that `ALTER COLUMN` puts at `column_index`. A table-level
+    /// PRIMARY KEY stays in the stored CREATE TABLE, so a column it names stays part of
+    /// the key, and the new type decides whether the column is a rowid alias.
+    pub fn column_for_alter(
+        &self,
+        column_index: usize,
+        definition: &ColumnDefinition,
+    ) -> Result<Column> {
+        let mut column = Column::try_from(definition)?;
+        if self.columns()[column_index].primary_key() && !self.primary_key_is_inline {
+            if column.is_generated() {
+                bail_parse_error!(
+                    "generated column \"{}\" cannot be part of the PRIMARY KEY",
+                    definition.col_name.as_str()
+                );
+            }
+            column.set_primary_key(true);
+            let is_exact_integer = definition.col_type.as_ref().is_some_and(|t| {
+                t.name.eq_ignore_ascii_case("INTEGER") && t.size.is_none() && !t.is_array()
+            });
+            let is_desc = self
+                .primary_key_columns
+                .first()
+                .is_some_and(|(_, order)| *order == SortOrder::Desc);
+            column.set_rowid_alias(
+                self.has_rowid
+                    && self.primary_key_columns.len() == 1
+                    && is_exact_integer
+                    && !is_desc,
+            );
+        }
+        Ok(column)
+    }
+
     pub fn get_rowid_alias_column(&self) -> Option<(usize, &Column)> {
         self.columns
             .iter()
@@ -3517,7 +3565,11 @@ impl BTreeTable {
     /// `CREATE TABLE t (x)`, whereas sqlite stores it with the original extra whitespace.
     pub fn to_sql(&self) -> String {
         let mut sql = format!("CREATE TABLE {} (", quote_ident(&self.name));
-        let needs_pk_inline = self.primary_key_columns.len() == 1;
+        let needs_pk_inline = self.primary_key_is_inline
+            && self.primary_key_columns.len() == 1
+            && self
+                .get_column(&self.primary_key_columns[0].0)
+                .is_some_and(|(_, col)| col.primary_key());
         // Add columns
         for (i, column) in self.columns.iter().enumerate() {
             if i > 0 {
@@ -3576,16 +3628,57 @@ impl BTreeTable {
         }
 
         let has_table_pk = !self.primary_key_columns.is_empty();
-        // Add table-level PRIMARY KEY constraint if exists
-        if !needs_pk_inline && has_table_pk {
+        let push_table_pk = |sql: &mut String| {
             sql.push_str(", PRIMARY KEY (");
             for (i, col) in self.primary_key_columns.iter().enumerate() {
                 if i > 0 {
                     sql.push_str(", ");
                 }
-                sql.push_str(&col.0);
+                sql.push_str(&quote_ident(&col.0));
+                if col.1 == SortOrder::Desc {
+                    sql.push_str(" DESC");
+                }
+                if self.has_autoincrement && self.primary_key_columns.len() == 1 {
+                    sql.push_str(" AUTOINCREMENT");
+                }
             }
             sql.push(')');
+        };
+
+        // Emit table-level PRIMARY KEY and UNIQUE constraints in `unique_sets` order so
+        // `sqlite_autoindex_<table>_<N>` numbering matches the original schema on reopen.
+        let mut emitted_table_pk = false;
+        for unique_set in &self.unique_sets {
+            if unique_set.is_primary_key {
+                if !needs_pk_inline && has_table_pk {
+                    push_table_pk(&mut sql);
+                    emitted_table_pk = true;
+                }
+                continue;
+            }
+            if unique_set.is_inline
+                && unique_set.columns.len() == 1
+                && self
+                    .get_column(&unique_set.columns[0].0)
+                    .is_some_and(|(_, col)| col.unique())
+            {
+                continue;
+            }
+            sql.push_str(", UNIQUE (");
+            for (i, (col_name, order)) in unique_set.columns.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&quote_ident(col_name));
+                if *order == SortOrder::Desc {
+                    sql.push_str(" DESC");
+                }
+            }
+            sql.push(')');
+        }
+
+        if !needs_pk_inline && has_table_pk && !emitted_table_pk {
+            push_table_pk(&mut sql);
         }
 
         for fk in &self.foreign_keys {
@@ -3645,31 +3738,6 @@ impl BTreeTable {
                 sql.push(' ');
             }
             sql.push_str(&check_constraint.sql());
-        }
-
-        // Add table-level UNIQUE constraints
-        for unique_set in &self.unique_sets {
-            // Skip primary key (handled above)
-            if unique_set.is_primary_key {
-                continue;
-            }
-            // Skip single-column unique constraints that were already emitted inline
-            if unique_set.columns.len() == 1 {
-                let col_name = &unique_set.columns[0].0;
-                if let Some((_, col)) = self.get_column(col_name) {
-                    if col.unique() {
-                        continue;
-                    }
-                }
-            }
-            sql.push_str(", UNIQUE (");
-            for (i, (col_name, _)) in unique_set.columns.iter().enumerate() {
-                if i > 0 {
-                    sql.push_str(", ");
-                }
-                sql.push_str(&quote_ident(col_name));
-            }
-            sql.push(')');
         }
 
         sql.push(')');
@@ -4329,6 +4397,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
     let has_rowid;
     let mut has_autoincrement = false;
     let mut primary_key_columns = vec![];
+    let mut primary_key_is_inline = false;
     let mut foreign_keys = vec![];
     let mut check_constraints = vec![];
     let mut cols: Vec<Column> = vec![];
@@ -4396,6 +4465,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                         columns: primary_key_columns.try_clone()?,
                         collations: pk_collations,
                         is_primary_key: true,
+                        is_inline: false,
                         conflict_clause: *conflict_clause,
                     })?;
                 } else if let ast::TableConstraint::Unique {
@@ -4426,6 +4496,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                         columns: unique_columns,
                         collations: unique_collations,
                         is_primary_key: false,
+                        is_inline: false,
                         conflict_clause: *conflict_clause,
                     };
                     unique_sets_constraints.try_push(unique_set)?;
@@ -4597,6 +4668,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                                 );
                             }
                             primary_key = true;
+                            primary_key_is_inline = true;
                             if *auto_increment {
                                 has_autoincrement = true;
                             }
@@ -4607,6 +4679,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                                 columns: try_vec![(name.clone(), order)]?,
                                 collations: try_vec![None]?,
                                 is_primary_key: true,
+                                is_inline: true,
                                 conflict_clause: *conflict_clause,
                             })?;
                         }
@@ -4631,6 +4704,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                                 columns: try_vec![(name.clone(), order)]?,
                                 collations: try_vec![None]?,
                                 is_primary_key: false,
+                                is_inline: true,
                                 conflict_clause: *conflict,
                             })?;
                         }
@@ -4838,6 +4912,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
         name: table_name,
         has_rowid,
         primary_key_columns,
+        primary_key_is_inline,
         has_autoincrement,
         columns: cols,
         is_strict,
@@ -5554,6 +5629,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         is_strict: false,
         has_autoincrement: false,
         primary_key_columns: try_vec![]?,
+        primary_key_is_inline: false,
         columns,
         foreign_keys: try_vec![]?,
         check_constraints: try_vec![]?,
@@ -6364,6 +6440,7 @@ mod tests {
             is_strict: false,
             has_autoincrement: false,
             primary_key_columns: vec![("nonexistent".to_string(), SortOrder::Asc)],
+            primary_key_is_inline: false,
             columns,
             unique_sets: vec![],
             foreign_keys: vec![],
@@ -7015,5 +7092,33 @@ mod tests {
             !schema.sequences.contains_key("broken_seq"),
             "rejected descriptor must not land in the sequences map",
         );
+    }
+
+    #[test]
+    fn table_level_pk_and_unique_order_survives_to_sql() {
+        for (original_sql, expected_sql) in [
+            (
+                "CREATE TABLE t (a TEXT, b TEXT, UNIQUE (a), PRIMARY KEY (b))",
+                "CREATE TABLE t (a TEXT, b TEXT, UNIQUE (a), PRIMARY KEY (b))",
+            ),
+            (
+                "CREATE TABLE u (a TEXT, b TEXT, PRIMARY KEY (b), UNIQUE (a))",
+                "CREATE TABLE u (a TEXT, b TEXT, PRIMARY KEY (b), UNIQUE (a))",
+            ),
+            (
+                "CREATE TABLE v (a TEXT, b TEXT, x TEXT, UNIQUE (a), PRIMARY KEY (b, x))",
+                "CREATE TABLE v (a TEXT, b TEXT, x TEXT, UNIQUE (a), PRIMARY KEY (b, x))",
+            ),
+            (
+                "CREATE TABLE w (a TEXT UNIQUE, b TEXT, PRIMARY KEY (b))",
+                "CREATE TABLE w (a TEXT UNIQUE, b TEXT, PRIMARY KEY (b))",
+            ),
+        ] {
+            let table = BTreeTable::from_sql(original_sql, 2).unwrap();
+            let sql = table.to_sql();
+            assert_eq!(sql, expected_sql);
+            let restored = BTreeTable::from_sql(&sql, 2).unwrap();
+            assert_eq!(restored.unique_sets, table.unique_sets, "{sql}");
+        }
     }
 }
